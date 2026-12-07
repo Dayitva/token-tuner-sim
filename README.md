@@ -4,7 +4,7 @@ An agent-based simulation of the Token Tuner mechanism described in
 [thisispalash/tits-dot-fun discussion #2](https://github.com/thisispalash/tits-dot-fun/discussions/2).
 It asks whether players can be incentivised to draw a target curve on a live price chart.
 
-**Live simulator:** https://claude.ai/artifact/QzyfGRWDQds9ZyxCUcD1uR (private; ask the owner for access)
+**Live simulator:** https://claude.ai/artifact/QzyfGRWDQds9ZyxCUcD1uR
 
 ## What's here
 
