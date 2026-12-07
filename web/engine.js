@@ -44,6 +44,8 @@ const DEFAULTS = {
   S: 1_000_000, price_unit: 1e-6, tau: 0.10, tau_mode: "fixed", tau_min: 0.0, lock_mult: 1.0,
   out_of_band_trade: "lock", keeper: true, end_grace_candles: 0, presale_cap: "none", floor_clamp: false, floor_margin: 0.25,
   base_fee: 0.003, drift_fee_slope: 0.05, max_fee: 0.10, keeper_share: 0.10, winner_share: 0.90, winner_prize: 0.0, residual_to: "stranded",
+  entry_fee: 0.0, prize_split: "winner", presale_price: "curve", presale_fail: "burn", presale_vest: "none",
+  payout_eligibility: "any", bounded_knobs: false,
   punisher: 2.0, winner_rule: "drift",
   n_followers: 30, follower_budget: 3.0, follower_participation: 0.7, follower_noise: 0.3,
   n_exiters: 0, exiter_budget: 3.0, exiter_presale_frac: 0.8, exiter_presale_ticks: 4, exiter_lead: 4.0, exiter_sell_rate: 0.25,
@@ -55,6 +57,8 @@ const DEFAULTS = {
   seed: 1,
 };
 
+const KNOB_BOUNDS = { rho: [0.5, 3.0], alpha: [-0.3, 0.3], d: [2, 6] };
+
 const AGENT_TYPES = ["follower", "exiter", "frontrunner", "griefer", "noise", "dust", "sniper"];
 
 const PRESETS = {
@@ -63,6 +67,11 @@ const PRESETS = {
     interpolate: true, tau_mode: "dynamic", tau_min: 0.05, lock_mult: 2.0, out_of_band_trade: "revert",
     floor_clamp: true, end_grace_candles: 4, presale_cap: "linear", drift_fee_slope: 0.10, winner_rule: "corrective",
   },
+};
+PRESETS.tournament = {
+  ...PRESETS.recommended,
+  residual_to: "correctors", presale_price: "uniform", entry_fee: 0.25, prize_split: "pro_rata",
+  presale_vest: "peak", presale_fail: "refund", payout_eligibility: "held_to_peak", bounded_knobs: true,
 };
 
 function makeConfig(overrides = {}) {
@@ -76,6 +85,13 @@ function preset(name, overrides = {}) {
 
 class Sim {
   constructor(cfg) {
+    if (cfg.bounded_knobs) {
+      cfg = { ...cfg };
+      for (const [k, [lo, hi]] of Object.entries(KNOB_BOUNDS)) {
+        if (cfg[k] < lo) cfg[k] = lo;
+        if (cfg[k] > hi) cfg[k] = hi;
+      }
+    }
     const c = (this.cfg = cfg);
     this.rng = new Rng(c.seed);
     this.tpc = c.ticks_per_candle;
@@ -84,6 +100,8 @@ class Sim {
     this.H_price = c.H * c.price_unit;
     this.vertex_x = vertexX(c.L, c.alpha);
     this.check_until = this.N - c.end_grace_candles * this.tpc;
+    this.peak_tick = Math.ceil(this.vertex_x * this.tpc) - 1;
+    if (this.peak_tick < 0) this.peak_tick = 0;
     this.raw_target = [];
     for (let i = 0; i <= this.N; i++) this.raw_target.push(this._rawTarget(i));
     let pbar = 0;
@@ -91,11 +109,13 @@ class Sim {
     pbar /= this.open_tick;
     const pd0 = this.raw_target[this.open_tick];
     this.q_star = pd0 / (pbar + pd0);
+    this.presale_avg = pbar;
     this.Q = 0; this.Y = 0;
     this.amm_open = false; this.X = 0; this.Yn = 0; this.k = 0; this.floor_price = 0; this.pot = 0;
     this.locked = false; this.lock_tick = null; this.lock_reason = null; this.lock_agent = null;
     this.burned = 0; this.keeper_paid = 0; this.protocol_paid = 0; this.residual_pool = 0; this.residual_paid = 0;
     this.reverts = 0; this.tick = 0; this.followers_left = 0;
+    this.prize_pool = 0; this.prize_paid = 0; this.prize_rollover = 0;
     this.agents = [];
     this._makeAgents();
     this.trades = [];
@@ -155,13 +175,21 @@ class Sim {
     for (const [type, n, budget] of spec)
       for (let i = 0; i < n; i++)
         this.agents.push({ id: this.agents.length, type, budget, native: budget, tokens: 0, bag: 0, pos: 0,
-          amm_trades: 0, volume: 0, fees: 0, drift: 0, survival: 0, corrective: 0, prize: 0 });
+          amm_trades: 0, volume: 0, fees: 0, drift: 0, survival: 0, corrective: 0, prize: 0,
+          vested: 0, max_tokens: 0, eligible: true, presale_spent: 0, entry_paid: 0 });
+    const fee = c.entry_fee;
+    for (const a of this.agents) {
+      const paid = fee < a.native ? fee : a.native;
+      a.native -= paid; a.entry_paid = paid; this.prize_pool += paid;
+    }
+    this.prize_pool += c.winner_prize;
   }
 
+  presalePrice(i) { return this.cfg.presale_price === "uniform" ? this.presale_avg : this.raw_target[i]; }
   presaleBuy(a, native) {
     if (native <= 1e-15) return;
     if (native > a.native) native = a.native;
-    const p = this.raw_target[this.tick];
+    const p = this.presalePrice(this.tick);
     let tokens = native / p;
     let left = this.cfg.S - this.Q;
     if (this.cfg.presale_cap === "linear") {
@@ -171,6 +199,8 @@ class Sim {
     if (tokens > left) { tokens = left; native = tokens * p; }
     if (tokens <= 0) return;
     a.native -= native; a.tokens += tokens; this.Q += tokens; this.Y += native; a.volume += native;
+    a.vested += tokens; a.presale_spent += native;
+    if (a.tokens > a.max_tokens) a.max_tokens = a.tokens;
     this.trades.push([this.tick, a.id, 1, native, tokens, p, p, 0, 0, 0]);
   }
   ammBuy(a, native) {
@@ -183,8 +213,16 @@ class Sim {
     const newYn = this.Yn + net, newX = this.k / newYn;
     return this._commit(a, 1, native, this.X - newX, fee, newX, newYn, p0, T);
   }
+  sellable(a) {
+    if (this.cfg.presale_vest === "peak" && this.tick < this.peak_tick) {
+      const free = a.tokens - a.vested;
+      return free > 0 ? free : 0;
+    }
+    return a.tokens;
+  }
   ammSell(a, tokens) {
-    if (tokens > a.tokens) tokens = a.tokens;
+    const cap = this.sellable(a);
+    if (tokens > cap) tokens = cap;
     if (tokens <= 1e-12) return false;
     const T = this.target(this.tick), p0 = this.price();
     const newX = this.X + tokens, newYn = this.k / newX, out = this.Yn - newYn;
@@ -208,6 +246,7 @@ class Sim {
     if (ratio > 0.999999) ratio = 0.999999;
     a.survival += -vol * Math.log(1 - ratio);
     a.corrective += d0 - d1;
+    if (this.tick < this.peak_tick && a.tokens > a.max_tokens) a.max_tokens = a.tokens;
     this.trades.push([this.tick, a.id, side, native, tokens, p0, p1, d0, d1, fee]);
     if (!ok) this._lock("trade_" + (p1 > T ? "high" : "low"), a.id);
     return true;
@@ -215,8 +254,17 @@ class Sim {
   _lock(reason, agentId = null) {
     this.locked = true; this.lock_tick = this.tick; this.lock_reason = reason; this.lock_agent = agentId;
     if (reason.startsWith("keeper")) this.keeper_paid = this.pot * this.cfg.keeper_share;
+    if (reason.startsWith("presale") && this.cfg.presale_fail === "refund") {
+      for (const a of this.agents) {
+        a.native += a.presale_spent + a.entry_paid;
+        a.tokens = 0;
+        this.prize_pool -= a.entry_paid;
+      }
+      this.Yn = 0;
+    }
     this.burned = this.Yn + this.pot - this.keeper_paid;
     this.Yn = 0; this.pot = 0;
+    this.prize_rollover = this.prize_pool; this.prize_pool = 0;
   }
 
   act(a) {
@@ -241,12 +289,12 @@ class Sim {
     if (!this.amm_open) {
       const r = this.open_tick - this.tick;
       let pbar = 0;
-      for (let j = this.tick; j < this.open_tick; j++) pbar += this.raw_target[j];
+      for (let j = this.tick; j < this.open_tick; j++) pbar += this.presalePrice(j);
       pbar /= r;
       const pd = this.raw_target[this.open_tick];
       const dq = (pd * (c.S - this.Q) - this.Y) / (pbar + pd);
       if (dq <= 0) return;
-      this.presaleBuy(a, dq / r / rem * mult * this.raw_target[this.tick]);
+      this.presaleBuy(a, dq / r / rem * mult * this.presalePrice(this.tick));
       return;
     }
     const T0 = this.target(this.tick);
@@ -350,6 +398,8 @@ class Sim {
     const order = this.agents.map((_, i) => i);
     for (let i = 0; i < this.N; i++) {
       this.tick = i;
+      if (i === this.peak_tick)
+        for (const a of this.agents) a.eligible = a.max_tokens <= 0 || a.tokens >= 0.5 * a.max_tokens;
       if (i === this.open_tick) this.openAmm();
       else if (this.amm_open && this.cfg.keeper) {
         const T = this.target(i), p = this.price();
@@ -365,38 +415,51 @@ class Sim {
     this.settle();
     return this;
   }
+  isEligible(a) { return this.cfg.payout_eligibility === "any" || a.eligible; }
+  payProRata(amount) {
+    let tot = 0;
+    for (const a of this.agents) if (a.corrective > 0 && this.isEligible(a)) tot += a.corrective;
+    if (tot <= 0) return 0;
+    for (const a of this.agents) if (a.corrective > 0 && this.isEligible(a)) {
+      const share = amount * a.corrective / tot;
+      a.native += share; a.prize += share;
+    }
+    return amount;
+  }
   settle() {
     const c = this.cfg;
     if (this.locked) return;
     this.residual_pool = this.Yn; this.Yn = 0;
     this.winners = this.computeWinners();
+    const w = this.winners[c.winner_rule];
     if (c.residual_to === "correctors") {
-      let tot = 0;
-      for (const a of this.agents) if (a.corrective > 0) tot += a.corrective;
-      if (tot > 0) {
-        for (const a of this.agents) if (a.corrective > 0) {
-          const share = this.residual_pool * a.corrective / tot;
-          a.native += share; a.prize += share;
-        }
-        this.residual_paid = this.residual_pool;
-      }
-    } else if (c.residual_to === "winner" && this.winners[c.winner_rule] !== null) {
-      const a = this.agents[this.winners[c.winner_rule]];
+      this.residual_paid = this.payProRata(this.residual_pool);
+    } else if (c.residual_to === "winner" && w !== null) {
+      const a = this.agents[w];
       a.native += this.residual_pool; a.prize += this.residual_pool;
       this.residual_paid = this.residual_pool;
     }
-    const w = this.winners[c.winner_rule];
-    if (w !== null) {
-      const prize = this.pot * c.winner_share + c.winner_prize;
-      this.agents[w].prize += prize; this.agents[w].native += prize;
+    const award = this.pot * c.winner_share + this.prize_pool;
+    let paid = 0;
+    if (c.prize_split === "pro_rata") paid = this.payProRata(award);
+    else if (w !== null) {
+      this.agents[w].prize += award; this.agents[w].native += award;
+      paid = award;
+    }
+    if (paid > 0) {
       this.protocol_paid = this.pot * (1 - c.winner_share);
-    } else this.protocol_paid = this.pot;
+      this.prize_paid = this.prize_pool;
+    } else {
+      this.protocol_paid = this.pot;
+      this.prize_rollover = this.prize_pool;
+    }
+    this.prize_pool = 0;
     this.pot = 0;
   }
   computeWinners() {
     const best = { drift: null, survival: null, corrective: null };
     for (const a of this.agents) {
-      if (a.amm_trades === 0) continue;
+      if (a.amm_trades === 0 || !this.isEligible(a)) continue;
       for (const rule of ["drift", "survival"]) {
         const b = best[rule];
         if (b === null || a[rule] < this.agents[b][rule]) best[rule] = a.id;
@@ -424,6 +487,8 @@ class Sim {
       lock_frac: this.lock_tick === null ? null : this.lock_tick / this.N,
       presale_Q_frac: this.Q / this.cfg.S, presale_Y: this.Y, burned: this.burned,
       keeper_paid: this.keeper_paid, protocol_paid: this.protocol_paid, residual_pool: this.residual_pool, residual_paid: this.residual_paid,
+      prize_paid: this.prize_paid, prize_rollover: this.prize_rollover,
+      n_eligible: this.agents.filter((a) => this.isEligible(a)).length,
       unsold_tokens_frac: unsold / this.cfg.S, fees, reverts: this.reverts, n_trades: this.trades.length,
       min_lock_cost: costs.length ? Math.min(...costs) : null,
       pnl_by_type, count_by_type, winner_type, winner_id: winners,
@@ -433,4 +498,4 @@ class Sim {
 
 function run(cfg) { return new Sim(cfg).run(); }
 
-globalThis.TokenTuner = { Rng, curvePrice, vertexX, hSequence, DEFAULTS, AGENT_TYPES, PRESETS, makeConfig, preset, Sim, run };
+globalThis.TokenTuner = { Rng, curvePrice, vertexX, hSequence, DEFAULTS, AGENT_TYPES, KNOB_BOUNDS, PRESETS, makeConfig, preset, Sim, run };

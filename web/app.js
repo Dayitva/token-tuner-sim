@@ -12,7 +12,7 @@
     griefer: { slot: 4, label: "Griefer", help: "Spends its budget pushing the price past the upper band the moment that's affordable, to lock and burn the pool." },
     noise: { slot: 5, label: "Noise", help: "Random small buys and sells after the AMM opens. Often still holding tokens at day end." },
     dust: { slot: 6, label: "Dust bot", help: "Makes tiny trades whenever the price sits near the target, to game per-trade scoring." },
-    sniper: { slot: 7, label: "Sniper", help: "Spends its whole budget in the first presale ticks, when tokens are cheapest, then dumps once the AMM opens." },
+    sniper: { slot: 7, label: "Sniper", help: "Spends its whole budget in the first presale ticks, when tokens are cheapest, then dumps once the AMM opens (or at the peak, if presale tokens vest)." },
   };
   const typeColor = (t) => `var(--s${TYPE_META[t].slot})`;
 
@@ -54,6 +54,15 @@
       ["winner_share", "Fee pot share to winner", "number", { min: 0, max: 1, step: 0.05 }],
       ["keeper_share", "Fee pot share to keeper on lock", "number", { min: 0, max: 1, step: 0.05 }],
       ["punisher", "Punisher p", "number", { min: 1, max: 4, step: 0.5 }],
+    ] },
+    { title: "Incentives (tournament)", open: true, fields: [
+      ["presale_price", "Presale price", "select", [["curve", "follows the curve"], ["uniform", "uniform (presale average)"]]],
+      ["entry_fee", "Entry fee per player", "number", { min: 0, step: 0.05 }],
+      ["prize_split", "Prize pool paid to", "select", [["winner", "one winner"], ["pro_rata", "correctors, pro-rata"]]],
+      ["payout_eligibility", "Payout eligibility", "select", [["any", "anyone"], ["held_to_peak", "held ≥ ½ bag at peak"]]],
+      ["presale_vest", "Presale tokens vest", "select", [["none", "immediately"], ["peak", "at the peak"]]],
+      ["presale_fail", "If presale fails", "select", [["burn", "burn"], ["refund", "refund buyers"]]],
+      ["bounded_knobs", "Bound winner knobs", "check"],
     ] },
     { title: "Agents", open: true, fields: [
       ["n_followers", "Followers", "number", { min: 0, max: 200, step: 1 }],
@@ -449,11 +458,16 @@
     const sm = sim.summary();
     const ok = !sm.locked;
     $("status").innerHTML = icon(ok) + (ok ? "Pool survived the day" : `Locked at candle ${fmt(sm.lock_candle, 2)} · ${REASONS[sm.lock_reason] || sm.lock_reason}`);
+    const refunded = sm.locked && sm.lock_reason.startsWith("presale") && sim.cfg.presale_fail === "refund";
+    const clamped = ["rho", "alpha", "d"].filter((k) => sim.cfg[k] !== cfg[k]);
     const items = [
       ["Presale sold", pct(sm.presale_Q_frac, 1) + " of supply"],
       ["Raised", fmt(sm.presale_Y, 2) + " native"],
       ["Fees", fmt(sm.fees, 3)],
-      ok ? ["Leftover in pool", fmt(sm.residual_pool, 2) + (sm.residual_paid > 0 ? " (paid out)" : " (stranded)")] : ["Burned", fmt(sm.burned, 2) + " native"],
+      ok ? ["Leftover in pool", fmt(sm.residual_pool, 2) + (sm.residual_paid > 0 ? " (paid out)" : " (stranded)")]
+        : refunded ? ["Refunded", "all presale buys"] : ["Burned", fmt(sm.burned, 2) + " native"],
+      ...(sm.prize_paid > 0 ? [["Prize pool paid", fmt(sm.prize_paid, 2)]] : sm.prize_rollover > 0 ? [["Prize pool rolled over", fmt(sm.prize_rollover, 2)]] : []),
+      ...(clamped.length ? [["Knobs clamped", clamped.map((k) => `${k} → ${+sim.cfg[k].toFixed(3)}`).join(", ")]] : []),
       ["Trades", sm.n_trades],
       ["Reverted", sm.reverts],
     ];
@@ -579,6 +593,114 @@
     host.innerHTML = html;
   }
 
+  // ---------- strategic play (replicator dynamics; mirrors experiments.replicator) ----------
+  const RP_TYPES = ["follower", "exiter"];
+  const RP_KEY = { follower: "n_followers", exiter: "n_exiters" };
+  function rpCounts(shares, total) {
+    const raw = shares.map((x) => x * total), out = raw.map(Math.floor);
+    const rest = raw.map((_, i) => i).sort((i, j) => (raw[j] - out[j]) - (raw[i] - out[i]));
+    for (const i of rest.slice(0, total - out.reduce((a, b) => a + b, 0))) out[i]++;
+    return out;
+  }
+  function runReplicator() {
+    const total = Math.max(4, Math.min(100, Number($("rp-n").value) || 30));
+    const gens = Math.max(2, Math.min(40, Number($("rp-g").value) || 10));
+    const seeds = Math.max(2, Math.min(100, Number($("rp-s").value) || 12));
+    const base = { ...cfg }, eta = 4, k = RP_TYPES.length;
+    let shares = RP_TYPES.map(() => 1 / k);
+    const traj = [];
+    const prog = $("rp-prog");
+    prog.hidden = false; prog.max = gens * k * seeds; prog.value = 0;
+    $("rp-run").disabled = true;
+    $("rp-note").textContent = "Running…";
+    let g = 0, i = 0, s = 0, counts = rpCounts(shares, total), acc = [], lock = 0, locks = 0, c = null;
+    const setup = () => {
+      c = { ...base };
+      RP_TYPES.forEach((u, j) => { c[RP_KEY[u]] = counts[j]; });
+      if (counts[i] === 0) { c[RP_KEY[RP_TYPES[i]]] = 1; const o = RP_TYPES[(i + 1) % k]; if (c[RP_KEY[o]] > 0) c[RP_KEY[o]] -= 1; }
+      acc[i] = 0; locks = 0;
+    };
+    setup();
+    const step = () => {
+      const t0 = performance.now();
+      while (g < gens && performance.now() - t0 < 30) {
+        const sm = new TT.Sim({ ...c, seed: s + 1 }).run().summary();
+        const t = RP_TYPES[i];
+        acc[i] += sm.count_by_type[t] ? sm.pnl_by_type[t] / sm.count_by_type[t] : 0;
+        if (sm.locked) locks++;
+        s++; prog.value++;
+        if (s < seeds) continue;
+        acc[i] /= seeds; if (counts[i] > 0) lock = locks / seeds;
+        s = 0; i++;
+        if (i < k) { setup(); continue; }
+        const pnl = acc.slice(), avg = shares.reduce((a, x, j) => a + x * pnl[j], 0);
+        traj.push({ gen: g, counts: counts.slice(), pnl, lock });
+        const w = shares.map((x, j) => x * Math.exp(eta * (pnl[j] - avg))), tot = w.reduce((a, b) => a + b, 0);
+        shares = w.map((x) => x / tot);
+        g++; i = 0; counts = rpCounts(shares, total); acc = [];
+        if (g < gens) setup();
+      }
+      if (g < gens) setTimeout(step, 0);
+      else { $("rp-run").disabled = false; prog.hidden = true; $("rp-note").textContent = `${total} players, ${seeds} seeds per generation, settings at the time you pressed Run.`; drawReplicator(traj, total); }
+    };
+    step();
+  }
+  function lineChart(host, xs, series, { ymin, ymax, yfmt = fmtAxis, label, xname = "Generation", ref = null }) {
+    host.innerHTML = "";
+    const W = Math.max(280, host.clientWidth), Hh = 200, m = { l: 44, r: 12, t: 8, b: 28 };
+    const svg = el("svg", { viewBox: `0 0 ${W} ${Hh}`, role: "img", "aria-label": label }, host);
+    const xOf = (j) => m.l + (xs.length > 1 ? j / (xs.length - 1) : 0.5) * (W - m.l - m.r);
+    const yOf = (v) => m.t + (1 - (v - ymin) / (ymax - ymin || 1)) * (Hh - m.t - m.b);
+    for (const v of niceTicks(ymin, ymax, 4)) {
+      el("line", { x1: m.l, x2: W - m.r, y1: yOf(v), y2: yOf(v), stroke: v === 0 && ymin < 0 ? "var(--axis)" : "var(--grid)" }, svg);
+      el("text", { x: m.l - 6, y: yOf(v) + 3.5, "text-anchor": "end" }, svg).textContent = yfmt(v);
+    }
+    el("line", { x1: m.l, x2: W - m.r, y1: Hh - m.b, y2: Hh - m.b, stroke: "var(--axis)" }, svg);
+    const every = Math.max(1, Math.ceil(xs.length / Math.floor(W / 40)));
+    xs.forEach((x, j) => { if (j % every === 0) el("text", { x: xOf(j), y: Hh - m.b + 15, "text-anchor": "middle" }, svg).textContent = x; });
+    if (ref !== null) el("line", { x1: m.l, x2: W - m.r, y1: yOf(ref), y2: yOf(ref), stroke: "var(--muted)", "stroke-dasharray": "4 4" }, svg);
+    for (const sr of series) {
+      let d = "";
+      sr.v.forEach((v, j) => { d += (j ? "L" : "M") + xOf(j).toFixed(1) + "," + yOf(v).toFixed(1); });
+      el("path", { d, fill: "none", stroke: sr.color, "stroke-width": 2, "stroke-linejoin": "round" }, svg);
+      sr.v.forEach((v, j) => el("circle", { cx: xOf(j), cy: yOf(v), r: 3, fill: sr.color, stroke: "var(--surface)", "stroke-width": 1.5 }, svg));
+    }
+    const guide = el("line", { y1: m.t, y2: Hh - m.b, stroke: "var(--axis)", visibility: "hidden" }, svg);
+    const hit = el("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: Hh - m.t - m.b, fill: "transparent" }, svg);
+    hit.addEventListener("mousemove", (ev) => {
+      const r = svg.getBoundingClientRect();
+      const px = (ev.clientX - r.left) * (W / r.width);
+      const j = Math.max(0, Math.min(xs.length - 1, Math.round((px - m.l) / (W - m.l - m.r) * (xs.length - 1))));
+      guide.setAttribute("x1", xOf(j)); guide.setAttribute("x2", xOf(j)); guide.setAttribute("visibility", "visible");
+      showTip(ev, `<div style="font-weight:600;margin-bottom:4px">${xname} ${xs[j]}</div>` + series.map((sr) => `<div class="row"><span><span class="swatch" style="background:${sr.color}"></span>${sr.name}</span><span>${sr.fmt ? sr.fmt(sr.v[j]) : sr.v[j]}</span></div>`).join(""));
+    });
+    hit.addEventListener("mouseleave", () => { guide.setAttribute("visibility", "hidden"); hideTip(); });
+  }
+  function drawReplicator(traj, total) {
+    const last = traj.slice(-3);
+    const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
+    const exEnd = mean(last.map((t) => t.counts[1])), lockEnd = Math.max(...last.map((t) => t.lock));
+    const folEnd = mean(last.map((t) => t.pnl[0]));
+    $("rp-out").innerHTML = `
+      <div class="tiles">
+        <div class="tile"><div class="v">${fmt(exEnd, 1)} / ${total}</div><div class="l">exiters where play settles (last 3 generations)</div></div>
+        <div class="tile"><div class="v">${fmtSigned(folEnd, 3)}</div><div class="l">follower PnL per agent at the end</div></div>
+        <div class="tile"><div class="v">${pct(lockEnd)}</div><div class="l">pools locked at the end</div></div>
+      </div>
+      <div class="grid2">
+        <div><h3>Exiters out of ${total} players</h3><div class="chart" id="rp-mix"></div></div>
+        <div><h3>PnL per agent by strategy</h3><div class="legend"><span><i style="border-color:${typeColor("follower")}"></i>Follower</span><span><i style="border-color:${typeColor("exiter")}"></i>Exiter</span></div><div class="chart" id="rp-pnl"></div></div>
+      </div>`;
+    const xs = traj.map((t) => t.gen + 1);
+    lineChart($("rp-mix"), xs, [{ name: "Exiters", v: traj.map((t) => t.counts[1]), color: typeColor("exiter") }],
+      { ymin: 0, ymax: total, label: "Exiter count per generation", yfmt: (v) => String(v) });
+    const all = traj.flatMap((t) => t.pnl);
+    const lo = Math.min(0, ...all), hi = Math.max(0, ...all);
+    const pad = (hi - lo) * 0.1 || 0.1;
+    lineChart($("rp-pnl"), xs, RP_TYPES.map((t, j) => ({ name: TYPE_META[t].label, v: traj.map((r) => r.pnl[j]), color: typeColor(t), fmt: (v) => fmtSigned(v, 3) })),
+      { ymin: lo - pad, ymax: hi + pad, label: "PnL per agent per generation", yfmt: (v) => fmtAxis(v), ref: 0 });
+  }
+
   // ---------- wire up ----------
   function init() {
     buildFields();
@@ -617,6 +739,7 @@
       }, 30);
     });
     $("mc-run").addEventListener("click", runMonteCarlo);
+    $("rp-run").addEventListener("click", runReplicator);
     $("theme").addEventListener("click", () => {
       const root = document.documentElement;
       const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
@@ -624,7 +747,7 @@
       try { localStorage.setItem("tt-theme", root.dataset.theme); } catch (e) { /* storage unavailable */ }
     });
     try { const t = localStorage.getItem("tt-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) { /* storage unavailable */ }
-    // URL hash: #preset=recommended&n_exiters=10&mc=100
+    // URL hash: #preset=recommended&n_exiters=10&mc=100&rp=1
     const hp = new URLSearchParams(location.hash.slice(1));
     if (hp.get("preset") && TT.PRESETS[hp.get("preset")]) { cfg = TT.preset(hp.get("preset")); activePreset = hp.get("preset"); }
     for (const [k, v] of hp) {
@@ -638,6 +761,7 @@
     window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(renderAll, 120); });
     rerun();
     if (hp.get("mc")) { $("mc-n").value = hp.get("mc"); runMonteCarlo(); }
+    if (hp.get("rp")) runReplicator();
   }
   init();
 })();

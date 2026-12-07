@@ -50,6 +50,14 @@ DEFAULTS = {
     "winner_share": 0.90,     # share of fee pot paid to the winner if the pool survives
     "winner_prize": 0.0,      # exogenous prize (knobs + Zora coin value), in native
     "residual_to": "stranded",  # native left in a surviving pool at day end: "stranded" | "winner" | "correctors"
+    # --- tournament extensions (not in the spec) ---
+    "entry_fee": 0.0,         # native every agent pays into the prize pool up front (lost on lock)
+    "prize_split": "winner",  # "winner": one winner takes pot share + prize pool | "pro_rata": split by positive corrective score
+    "presale_price": "curve", # "curve" (spec): pay the scheduled price | "uniform": every presale buy pays the presale's average price
+    "presale_fail": "burn",   # "burn" (spec) | "refund": if the AMM can't open in band, presale buys and entry fees are returned
+    "presale_vest": "none",   # "none" | "peak": presale-bought tokens can't be sold before the curve's peak
+    "payout_eligibility": "any",  # "any" | "held_to_peak": prizes/residual only to agents still holding >= half their max bag at the peak
+    "bounded_knobs": False,   # clamp winner knobs (rho, alpha, d) to KNOB_BOUNDS
     # --- scoring ---
     "punisher": 2.0,
     "winner_rule": "drift",   # "drift" | "survival" | "corrective"
@@ -64,6 +72,9 @@ DEFAULTS = {
     "n_snipers": 0, "sniper_budget": 3.0, "sniper_ticks": 4, "sniper_sell_rate": 0.25,
     "seed": 1,
 }
+
+# Knob ranges a winner may pick from when bounded_knobs is on (see notebook section 12).
+KNOB_BOUNDS = {"rho": (0.5, 3.0), "alpha": (-0.3, 0.3), "d": (2, 6)}
 
 AGENT_TYPES = ["follower", "exiter", "frontrunner", "griefer", "noise", "dust", "sniper"]
 
@@ -93,6 +104,20 @@ PRESETS = {
         "winner_rule": "corrective",
     },
 }
+# Recommended fixes + incentive changes: uniform presale price, an entry-fee prize pool
+# split by corrective score, presale vesting to the peak, payouts only to holders,
+# bounded knobs. Self-funded: no external prize.
+PRESETS["tournament"] = {
+    **PRESETS["recommended"],
+    "residual_to": "correctors",
+    "presale_price": "uniform",
+    "entry_fee": 0.25,
+    "prize_split": "pro_rata",
+    "presale_vest": "peak",
+    "presale_fail": "refund",
+    "payout_eligibility": "held_to_peak",
+    "bounded_knobs": True,
+}
 
 
 def preset(name, **overrides):
@@ -111,6 +136,13 @@ def preset(name, **overrides):
 
 class Sim:
     def __init__(self, cfg):
+        if cfg["bounded_knobs"]:
+            cfg = dict(cfg)
+            for k, (lo, hi) in KNOB_BOUNDS.items():
+                if cfg[k] < lo:
+                    cfg[k] = lo
+                if cfg[k] > hi:
+                    cfg[k] = hi
         self.cfg = cfg
         c = cfg
         self.rng = Rng(c["seed"])
@@ -120,6 +152,9 @@ class Sim:
         self.H_price = c["H"] * c["price_unit"]
         self.vertex_x = vertex_x(c["L"], c["alpha"])
         self.check_until = self.N - c["end_grace_candles"] * self.tpc
+        self.peak_tick = math.ceil(self.vertex_x * self.tpc) - 1
+        if self.peak_tick < 0:
+            self.peak_tick = 0
 
         # raw scheduled targets per tick (+1 for lookahead past the end)
         self.raw_target = [self._raw_target(i) for i in range(self.N + 1)]
@@ -130,6 +165,7 @@ class Sim:
         pbar /= self.open_tick
         pd = self.raw_target[self.open_tick]
         self.q_star = pd / (pbar + pd)
+        self.presale_avg = pbar
 
         # presale state
         self.Q = 0.0
@@ -152,6 +188,9 @@ class Sim:
         self.residual_paid = 0.0
         self.residual_pool = 0.0  # native left in a surviving pool at day end (stranded; treated as protocol's)
         self.reverts = 0
+        self.prize_pool = 0.0
+        self.prize_paid = 0.0
+        self.prize_rollover = 0.0
         self.tick = 0
         self.followers_left = 0
 
@@ -238,15 +277,27 @@ class Sim:
                     "native": budget, "tokens": 0.0, "bag": 0.0, "pos": 0.0,
                     "amm_trades": 0, "volume": 0.0, "fees": 0.0,
                     "drift": 0.0, "survival": 0.0, "corrective": 0.0, "prize": 0.0,
+                    "vested": 0.0, "max_tokens": 0.0, "eligible": True,
+                    "presale_spent": 0.0, "entry_paid": 0.0,
                 })
+        fee = c["entry_fee"]
+        for a in self.agents:
+            paid = fee if fee < a["native"] else a["native"]
+            a["native"] -= paid
+            a["entry_paid"] = paid
+            self.prize_pool += paid
+        self.prize_pool += c["winner_prize"]
 
     # ----- trading primitives ---------------------------------------------
+    def presale_price(self, i):
+        return self.presale_avg if self.cfg["presale_price"] == "uniform" else self.raw_target[i]
+
     def presale_buy(self, a, native):
         if native <= 1e-15:
             return
         if native > a["native"]:
             native = a["native"]
-        p = self.raw_target[self.tick]
+        p = self.presale_price(self.tick)
         tokens = native / p
         left = self.cfg["S"] - self.Q
         if self.cfg["presale_cap"] == "linear":
@@ -263,6 +314,10 @@ class Sim:
         self.Q += tokens
         self.Y += native
         a["volume"] += native
+        a["vested"] += tokens
+        a["presale_spent"] += native
+        if a["tokens"] > a["max_tokens"]:
+            a["max_tokens"] = a["tokens"]
         self.trades.append((self.tick, a["id"], 1, native, tokens, p, p, 0.0, 0.0, 0.0))
 
     def amm_buy(self, a, native):
@@ -280,9 +335,16 @@ class Sim:
         new_X = self.k / new_Yn
         return self._commit(a, 1, native, self.X - new_X, fee, new_X, new_Yn, p0, T)
 
+    def sellable(self, a):
+        if self.cfg["presale_vest"] == "peak" and self.tick < self.peak_tick:
+            free = a["tokens"] - a["vested"]
+            return free if free > 0 else 0.0
+        return a["tokens"]
+
     def amm_sell(self, a, tokens):
-        if tokens > a["tokens"]:
-            tokens = a["tokens"]
+        cap = self.sellable(a)
+        if tokens > cap:
+            tokens = cap
         if tokens <= 1e-12:
             return False
         T = self.target(self.tick)
@@ -323,6 +385,8 @@ class Sim:
             ratio = 0.999999
         a["survival"] += -vol * math.log(1 - ratio)
         a["corrective"] += d0 - d1
+        if self.tick < self.peak_tick and a["tokens"] > a["max_tokens"]:
+            a["max_tokens"] = a["tokens"]
         self.trades.append((self.tick, a["id"], side, native, tokens, p0, p1, d0, d1, fee))
         if not ok:
             self._lock("trade_" + ("high" if p1 > T else "low"), a["id"])
@@ -335,9 +399,17 @@ class Sim:
         self.lock_agent = agent_id
         if reason.startswith("keeper"):
             self.keeper_paid = self.pot * self.cfg["keeper_share"]
+        if reason.startswith("presale") and self.cfg["presale_fail"] == "refund":
+            for a in self.agents:
+                a["native"] += a["presale_spent"] + a["entry_paid"]
+                a["tokens"] = 0.0
+                self.prize_pool -= a["entry_paid"]
+            self.Yn = 0.0
         self.burned = self.Yn + self.pot - self.keeper_paid
         self.Yn = 0.0
         self.pot = 0.0
+        self.prize_rollover = self.prize_pool  # not paid out; carried to the next day (lost to these players)
+        self.prize_pool = 0.0
 
     # ----- agent policies --------------------------------------------------
     def act(self, a):
@@ -373,14 +445,14 @@ class Sim:
             r = self.open_tick - self.tick
             pbar = 0.0
             for j in range(self.tick, self.open_tick):  # plain loop: parity with JS (sum() is compensated)
-                pbar += self.raw_target[j]
+                pbar += self.presale_price(j)
             pbar /= r
             pd = self.raw_target[self.open_tick]
             dq = (pd * (self.cfg["S"] - self.Q) - self.Y) / (pbar + pd)
             if dq <= 0:
                 return
             # spread the remaining token requirement evenly over remaining presale ticks
-            self.presale_buy(a, dq / r / rem * mult * self.raw_target[self.tick])
+            self.presale_buy(a, dq / r / rem * mult * self.presale_price(self.tick))
             return
         T0 = self.target(self.tick)
         T1 = self.target(self.tick + 1) if self.tick + 1 < self.N else T0
@@ -523,6 +595,9 @@ class Sim:
         n_followers = self.cfg["n_followers"]
         for i in range(self.N):
             self.tick = i
+            if i == self.peak_tick:
+                for a in self.agents:
+                    a["eligible"] = a["max_tokens"] <= 0 or a["tokens"] >= 0.5 * a["max_tokens"]
             if i == self.open_tick:
                 self.open_amm()
             elif self.amm_open and self.cfg["keeper"]:
@@ -545,6 +620,24 @@ class Sim:
         self.settle()
         return self
 
+    def is_eligible(self, a):
+        return self.cfg["payout_eligibility"] == "any" or a["eligible"]
+
+    def pay_pro_rata(self, amount):
+        """Split amount by positive corrective score among eligible agents. Returns amount paid."""
+        tot = 0.0
+        for a in self.agents:
+            if a["corrective"] > 0 and self.is_eligible(a):
+                tot += a["corrective"]
+        if tot <= 0:
+            return 0.0
+        for a in self.agents:
+            if a["corrective"] > 0 and self.is_eligible(a):
+                share = amount * a["corrective"] / tot
+                a["native"] += share
+                a["prize"] += share
+        return amount
+
     def settle(self):
         c = self.cfg
         if self.locked:
@@ -553,39 +646,37 @@ class Sim:
         self.residual_pool = self.Yn
         self.Yn = 0.0
         self.winners = self.compute_winners()
+        w = self.winners[c["winner_rule"]]
         if c["residual_to"] == "correctors":
             # pro-rata to positive corrective score (rewards pulling price back to the curve)
-            tot = 0.0
-            for a in self.agents:
-                if a["corrective"] > 0:
-                    tot += a["corrective"]
-            if tot > 0:
-                for a in self.agents:
-                    if a["corrective"] > 0:
-                        share = self.residual_pool * a["corrective"] / tot
-                        a["native"] += share
-                        a["prize"] += share
-                self.residual_paid = self.residual_pool
-        elif c["residual_to"] == "winner" and self.winners[c["winner_rule"]] is not None:
-            a = self.agents[self.winners[c["winner_rule"]]]
+            self.residual_paid = self.pay_pro_rata(self.residual_pool)
+        elif c["residual_to"] == "winner" and w is not None:
+            a = self.agents[w]
             a["native"] += self.residual_pool
             a["prize"] += self.residual_pool
             self.residual_paid = self.residual_pool
-        # pot pays winner
-        w = self.winners[c["winner_rule"]]
-        if w is not None:
-            prize = self.pot * c["winner_share"] + c["winner_prize"]
-            self.agents[w]["prize"] += prize
-            self.agents[w]["native"] += prize
+        # fee pot share + prize pool
+        award = self.pot * c["winner_share"] + self.prize_pool
+        paid = 0.0
+        if c["prize_split"] == "pro_rata":
+            paid = self.pay_pro_rata(award)
+        elif w is not None:
+            self.agents[w]["prize"] += award
+            self.agents[w]["native"] += award
+            paid = award
+        if paid > 0:
             self.protocol_paid = self.pot * (1 - c["winner_share"])
+            self.prize_paid = self.prize_pool
         else:
             self.protocol_paid = self.pot
+            self.prize_rollover = self.prize_pool
+        self.prize_pool = 0.0
         self.pot = 0.0
 
     def compute_winners(self):
         best = {"drift": None, "survival": None, "corrective": None}
         for a in self.agents:
-            if a["amm_trades"] == 0:
+            if a["amm_trades"] == 0 or not self.is_eligible(a):
                 continue
             for rule in ("drift", "survival"):
                 b = best[rule]
@@ -618,6 +709,9 @@ class Sim:
             "protocol_paid": self.protocol_paid,
             "residual_pool": self.residual_pool,
             "residual_paid": self.residual_paid,
+            "prize_paid": self.prize_paid,
+            "prize_rollover": self.prize_rollover,
+            "n_eligible": sum(1 for a in self.agents if self.is_eligible(a)),
             "unsold_tokens_frac": sum(a["tokens"] for a in self.agents) / self.cfg["S"],
             "fees": sum(a["fees"] for a in self.agents),
             "reverts": self.reverts,

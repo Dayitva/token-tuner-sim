@@ -309,10 +309,238 @@ for d in (2, 4):
 md(r"""
 Most knob combinations survive. The exception is **very pointy curves (ρ = 7) with an early AMM open**:
 `P(D)` is close to 0, so the presale raises almost nothing and the pool is too thin to hold any band.
-Because the winner sets tomorrow's knobs, **a winner can choose an unplayable day**. The protocol should
-bound the knobs, e.g. require `P(D) ≥ 25%·H`, or seed liquidity.
+Because the winner sets tomorrow's knobs, **a winner can choose an unplayable day**. Section 13 bounds them.
 
-## 10. Conclusions
+---
+
+# Part II: Incentives
+
+Part I made the mechanism *survive*. Part II asks whether anyone would *choose* to cooperate.
+The engine now has these extra levers (all off by default, so Part I is unchanged):
+
+| Config key | Options | What it does |
+|---|---|---|
+| `presale_price` | `curve` (spec) / `uniform` | Uniform: every presale buy pays the presale's average price, so buying first is no longer cheaper |
+| `entry_fee` | native | Every player pays it into a prize pool up front |
+| `winner_prize` | native | External subsidy added to the prize pool |
+| `prize_split` | `winner` / `pro_rata` | Pro-rata: prize pool and fee-pot share split by positive corrective score |
+| `presale_vest` | `none` / `peak` | Presale tokens can't be sold before the curve's peak |
+| `payout_eligibility` | `any` / `held_to_peak` | Only players still holding ≥ ½ their max bag at the peak can be paid |
+| `presale_fail` | `burn` (spec) / `refund` | If the AMM can't open in band, presale buys and entry fees are returned |
+| `bounded_knobs` | bool | Winner knobs clamped to `KNOB_BOUNDS` |
+
+The `tournament` preset is `recommended` plus: leftover pool native → correctors, uniform presale price,
+entry fee 0.25, pro-rata prize split, vesting to the peak, holder-only payouts, refund on presale failure,
+bounded knobs. **No external money.**
+
+## 10. Strategic play: where does the player mix settle?
+
+The agents follow fixed scripts, so Part I's defection sweeps take the share of exiters as given.
+Here it evolves. Thirty players choose between following and exiting. Each generation plays the current
+mix over 12 seeds, then shares move toward the strategy that paid more (replicator dynamics:
+`x_i ← x_i · exp(4·(PnL_i − mean PnL))`). Noise traders stay fixed at 5.
+""")
+
+code(r"""
+from tokentuner.experiments import replicator, best_response
+GENS, RSEEDS = 10, 12
+def settle(tr):
+    last = tr[-3:]
+    return (np.mean([g["counts"]["exiter"] for g in last]), np.mean([g["pnl"]["follower"] for g in last]),
+            np.mean([g["pnl"]["exiter"] for g in last]), max(g["lock_rate"] for g in last))
+runs10 = {
+    "recommended, leftover → correctors": tt.preset("recommended", residual_to="correctors"),
+    "tournament": tt.preset("tournament"),
+}
+traj10 = {k: replicator(v, generations=GENS, seeds=RSEEDS) for k, v in runs10.items()}
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.4))
+for (name, tr), color in zip(traj10.items(), (INK2, C["follower"])):
+    g = [t["gen"] + 1 for t in tr]
+    axes[0].plot(g, [t["counts"]["exiter"] for t in tr], "o-", color=color, label=name)
+    axes[1].plot(g, [t["lock_rate"] for t in tr], "o-", color=color, label=name)
+axes[0].set_ylim(-1, 31); axes[0].set_xlabel("generation"); axes[0].set_ylabel("exiters (of 30)"); axes[0].set_title("Exiters per generation"); axes[0].legend(fontsize=8.5)
+axes[1].set_ylim(-0.05, 1.05); axes[1].set_xlabel("generation"); axes[1].set_title("Lock rate"); plt.tight_layout()
+for name, tr in traj10.items():
+    e, f, x, l = settle(tr)
+    print(f"{name:38s} settles at {e:4.1f}/30 exiters | follower {f:+.3f} | exiter {x:+.3f} | lock {l:.0%}")
+""")
+
+md(r"""
+**Under the recommended rules, cooperation unravels.** Exiting pays more, so players switch. Once about
+22 of 30 are exiting, too few players are left to fund the presale at the right price, every pool locks,
+and everyone loses their stake. That is a tragedy of the commons, not an equilibrium anyone wants.
+
+**Under the tournament rules, play settles at a few exiters (about 3 of 30), and every pool survives.**
+At that point the two strategies pay about the same, so nobody has a reason to switch.
+
+## 11. Which lever does the work?
+
+Equilibrium of the same dynamics with each lever added on its own to `recommended` (leftover → correctors).
+""")
+
+code(r"""
+R = {"residual_to": "correctors"}
+levers = [
+    ("none", {}),
+    ("vest to peak", {"presale_vest": "peak"}),
+    ("vest + held_to_peak + pro_rata", {"presale_vest": "peak", "payout_eligibility": "held_to_peak", "prize_split": "pro_rata"}),
+    ("uniform presale price", {"presale_price": "uniform"}),
+    ("uniform + vest + held + pro_rata", {"presale_price": "uniform", "presale_vest": "peak", "payout_eligibility": "held_to_peak", "prize_split": "pro_rata"}),
+    ("… + entry fee 0.25 (tournament)", {"presale_price": "uniform", "presale_vest": "peak", "payout_eligibility": "held_to_peak", "prize_split": "pro_rata", "entry_fee": 0.25}),
+]
+print(f"{'lever':36s} {'exiters/30':>10s} {'follower':>9s} {'exiter':>8s} {'lock':>6s}")
+for name, ov in levers:
+    e, f, x, l = settle(replicator(tt.preset("recommended", **R, **ov), generations=GENS, seeds=RSEEDS))
+    print(f"{name:36s} {e:10.1f} {f:+9.3f} {x:+8.3f} {l:6.0%}")
+""")
+
+md(r"""
+**Uniform presale pricing is the lever that stops the collapse.** The exiter's edge was never mainly
+*when it sells*. It was buying the first presale ticks at near-zero curve prices. Charging every presale
+buyer the same average price removes that edge, and play settles at about half exiters with no locks.
+
+Vesting and holder-only payouts change almost nothing on their own: exiters already earn no prize, because
+selling into a rising curve gives them a negative corrective score. They are still worth keeping as
+defences. Vesting stops snipers dumping at the open, and holder-only payouts stop a player selling at the top
+and then collecting prizes for a few corrective trades.
+
+What remains is structural. **Somebody has to hold the token while the curve falls, and selling at the top
+always beats that.** The only way to close the gap is to pay the people who carry the decline.
+
+## 12. Who pays for cooperation?
+
+Equilibrium as a function of the entry fee (paid by everyone and redistributed to correctors) versus an
+external prize (outside money). Both are added to uniform + vest + held + pro-rata.
+""")
+
+code(r"""
+T = {k: v for k, v in tt.PRESETS["tournament"].items() if k not in ("entry_fee",)}
+rows12 = []
+for fee, prize in [(0, 0), (0.1, 0), (0.25, 0), (0.5, 0), (0, 1), (0, 2), (0, 4)]:
+    e, f, x, l = settle(replicator(tt.preset("recommended", **{**T, "entry_fee": fee, "winner_prize": prize}), generations=GENS, seeds=RSEEDS))
+    rows12.append((fee, prize, e, f, x, l))
+    print(f"entry fee {fee:4.2f} | external prize {prize:3.0f} → exiters {e:4.1f}/30 | follower {f:+.3f} | exiter {x:+.3f} | lock {l:.0%}")
+fig, ax = plt.subplots(figsize=(8, 3.2))
+fee_rows = [r for r in rows12 if r[1] == 0]; prize_rows = [r for r in rows12 if r[0] == 0]
+ax.plot([r[0] * 35 for r in fee_rows], [r[2] for r in fee_rows], "o-", color=C["follower"], label="entry fee (self-funded)")
+ax.plot([r[1] for r in prize_rows], [r[2] for r in prize_rows], "o--", color=INK2, label="external prize")
+ax.set_xlabel("native added to the prize pool per pool-day"); ax.set_ylabel("exiters at equilibrium (of 30)")
+ax.set_title("A self-funded entry fee beats an external prize of the same size"); ax.legend(); plt.tight_layout()
+""")
+
+code(r"""
+mc = monte_carlo(tt.preset("tournament", n_exiters=3, n_followers=27), SEEDS)
+r0 = mc["runs"][0]
+print("Flows per pool-day, tournament with 3 exiters (mean over seeds):")
+for t in ("follower", "exiter", "noise"):
+    pnl = np.mean([x["pnl_by_type"][t] for x in mc["runs"]])
+    print(f"  {t:9s} total PnL {pnl:+7.2f}  per agent {mc['mean_pnl_per_agent'][t]:+.3f}")
+print(f"  prize pool paid {np.mean([x['prize_paid'] for x in mc['runs']]):.2f} | leftover paid {np.mean([x['residual_paid'] for x in mc['runs']]):.2f}")
+""")
+
+md(r"""
+An entry fee works better than an outside prize of the same size, because it does two things at once:
+it adds to the cooperators' reward *and* it taxes the defectors. A fee of 0.25 (8% of a 3-native budget)
+puts about 9 native per day into the pool, and that alone takes exiters from about 14 to about 3. A fee of
+0.5 removes them entirely.
+
+**The catch is in the flows above.** The game is still close to zero-sum, so cooperators' profit is somebody
+else's loss. That is mostly the **noise traders**: casual players who trade randomly and are still holding
+tokens when they expire. Their entry fee and their losses fund everyone else. A real launch needs a steady
+supply of them, or outside money, or both. Think of it as the rake in a poker room: the game works if
+players value the fun more than what it costs them.
+
+## 13. Bounded knobs
+
+Under the tournament rules (with 5 exiters, knobs unbounded), how does the winner's choice affect the day?
+""")
+
+code(r"""
+base13 = tt.preset("tournament", n_exiters=5, bounded_knobs=False)
+rhos = [0.5, 1, 2, 3, 5, 7]; alphas = [-0.6, -0.3, 0, 0.3, 0.6]; ds = [2, 3, 4, 6, 8, 12]
+F = np.array([[monte_carlo({**base13, "rho": r, "alpha": a}, 8)["mean_pnl_per_agent"]["follower"] for a in alphas] for r in rhos])
+Y = np.array([[np.mean([x["presale_Y"] for x in monte_carlo({**base13, "rho": r, "d": d}, 4)["runs"]]) for d in ds] for r in rhos])
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.4))
+for ax, M, xs, xl, title, fmt, cmap in [
+    (axes[0], F, alphas, "α", "Follower PnL per agent (d = 4)", "{:+.2f}", "Blues"),
+    (axes[1], Y, ds, "d", "Native raised in the presale (α = 0)", "{:.0f}", "Blues")]:
+    im = ax.imshow(M, cmap=cmap, aspect="auto"); ax.grid(False)
+    ax.set_xticks(range(len(xs)), [f"{xl}={v:+.2g}" if xl == "α" else f"{xl}={v}" for v in xs]); ax.set_yticks(range(len(rhos)), [f"ρ={v:g}" for v in rhos])
+    for i in range(len(rhos)):
+        for j in range(len(xs)):
+            ax.text(j, i, fmt.format(M[i, j]), ha="center", va="center", color="white" if M[i, j] > M.max() * 0.6 else INK, fontsize=8.5)
+    ax.set_title(title); plt.colorbar(im, ax=ax, shrink=0.8)
+plt.tight_layout()
+print("KNOB_BOUNDS =", tt.KNOB_BOUNDS)
+""")
+
+md(r"""
+Under the tournament rules, pools rarely lock anywhere on the grid. Bad knobs make the day **thin**
+instead of fatal: pointy curves (large ρ) and a late AMM open (large d) shrink the presale raise from about 38
+native to under 1, and follower PnL shrinks toward zero. Strong right skew (α = +0.6) also cuts follower PnL,
+because the price climbs for longer before anyone is paid to carry the decline.
+
+The engine's `KNOB_BOUNDS` keep the winner inside the region where the day is still worth playing:
+**ρ ∈ [0.5, 3], α ∈ [−0.3, 0.3], d ∈ [2, 6]**.
+
+## 14. Robustness of the tournament rules
+
+Each adversary type is added to the tournament preset, at the default knobs and at the two worst corners of
+the bounds.
+""")
+
+code(r"""
+advs = [("griefer ×1 (10 native)", {"n_griefers": 1, "griefer_budget": 10}), ("snipers ×5", {"n_snipers": 5}),
+        ("front-runners ×5", {"n_frontrunners": 5}), ("dust bots ×5", {"n_dust": 5}), ("exiters ×10", {"n_exiters": 10})]
+corners = [("default", {}), ("ρ=3 α=+0.3 d=6", {"rho": 3, "alpha": 0.3, "d": 6}), ("ρ=3 α=−0.3 d=6", {"rho": 3, "alpha": -0.3, "d": 6})]
+print(f"{'':24s}" + "".join(f"{c:>34s}" for c, _ in corners))
+for an, ao in advs:
+    cells = []
+    for cn, co in corners:
+        mc = monte_carlo(tt.preset("tournament", **co, **ao), 20); m = mc["mean_pnl_per_agent"]
+        adv = [t for t in m if t not in ("follower", "noise")][0]
+        cells.append(f"lock {mc['lock_rate']:.0%} fol {m['follower']:+.2f} {adv[:5]} {m[adv]:+.2f}")
+    print(f"{an:24s}" + "".join(f"{c:>34s}" for c in cells))
+""")
+
+md(r"""
+Inside the bounds, no adversary locks a pool. Griefers can't even trade, because out-of-band trades revert;
+they just lose their entry fee. Front-runners and dust bots lose money. The one strategy that still pays at
+the right-skewed corner is **sniping**: buy the whole budget in the presale and sell at the peak.
+Under uniform pricing that is just an exiter with a larger stake, and section 10's dynamics apply to it.
+
+## 15. Cold start: how many players does a day need?
+
+Tournament rules, 10% of players exiting, 5 noise traders, varying the number of followers.
+""")
+
+code(r"""
+nf = [3, 5, 8, 10, 12, 20, 30]
+fig, ax = plt.subplots(figsize=(8, 3.2))
+for fail, ls in (("burn", "--"), ("refund", "-")):
+    res = [monte_carlo(tt.preset("tournament", n_followers=n, n_exiters=round(n / 10), presale_fail=fail), 20) for n in nf]
+    ax.plot(nf, [x["mean_pnl_per_agent"]["follower"] for x in res], ls, marker="o", color=C["follower"], label=f"follower PnL · failed presale → {fail}")
+    if fail == "refund":
+        for n, x in zip(nf, res):
+            print(f"{n:3d} followers ({3*n:3d} native): lock {x['lock_rate']:.0%} {dict(x['lock_reasons'])} | follower {x['mean_pnl_per_agent']['follower']:+.3f}")
+ax.axhline(0, color="#c3c2b7", lw=1); ax.set_xlabel("followers (3 native each)"); ax.set_ylabel("PnL per agent")
+ax.set_title("Below ~10 players the day fails; a refund makes that free"); ax.legend(fontsize=8.5); plt.tight_layout()
+""")
+
+md(r"""
+The threshold is **capital, not headcount**. At this scale the presale needs about 26 native to open on the curve.
+
+- **Five or fewer followers:** the presale can't fill, so the AMM opens below the band. Under the spec
+  that burns everything. With `presale_fail = "refund"` everyone gets their money back.
+- **Eight followers:** the presale just fills, but the players have spent their capital. They can't
+  keep buying as the target climbs, so the keeper locks the pool low and burns the stake. That case still
+  needs a fix: for example, size the day to committed capital (set `price_unit` from yesterday's raise or
+  from deposits), or require a minimum raise above the open threshold.
+- **Ten or more followers:** the day works, and smaller crowds earn more per head.
+
+## 16. Conclusions
+
+### Mechanics (Part I)
 
 **The spec as written isn't viable: 100% of pools lock even when every player cooperates.** The reasons, in order of impact:
 
@@ -326,26 +554,29 @@ bound the knobs, e.g. require `P(D) ≥ 25%·H`, or seed liquidity.
    trades, and let the keeper lock only when the price drifts out of band.
 5. **Drift and survival scoring are won by dust bots.** → Use corrective scoring, `Σ(δ_before − δ_after)`.
 
-**With these fixes (the "recommended" preset), pools survive across most knob settings and against
-snipers, griefers, front-runners and up to two-thirds of players defecting.**
+With these fixes (the `recommended` preset), pools survive across most knob settings and against
+snipers, griefers, front-runners and up to two-thirds of players defecting.
 
-**The incentive problem remains.** An arch is a mandatory pump-and-dump. Everyone who buys must sell, so
-early buyers and early sellers (exiters) gain at the expense of whoever holds through the peak:
+### Incentives (Part II)
 
-- About 40% of presale capital is left in the pool at day end. If that leftover goes to nobody, followers lose money.
-- Paying it to the winner, or to correctors pro-rata, lifts follower PnL to about break-even or slightly positive.
-- **Exiting still pays more than following.** Cooperation is individually rational but not dominant.
+6. **Under the recommended rules, cooperation unravels when players adapt.** Exiting pays more, and once
+   enough players defect, the presale fails and every pool locks.
+7. **Charge one price for the whole presale.** Curve-priced presale ticks hand the first buyers near-free
+   tokens. That is the main source of the exiter's edge, and removing it stops the collapse.
+8. **Fund cooperation with an entry fee, paid out to correctors.** A fee of 0.25 per player (8% of stake) keeps
+   defectors to about 10% of players with no outside money. It works better than an external prize of the same
+   size, because it also taxes defectors.
+9. **Refund failed presales and bound the knobs.** Low-turnout days then cost nothing, and a winner can no
+   longer choose an unplayable day.
 
-Ideas to test next (each is a knob away in the engine):
-- Make leftover/prize eligibility depend on holding through the peak.
-- Vest presale tokens until the AMM opens.
-- Exclude agents whose net corrective score is negative from the payout.
-- Fund an external prize: how large does `winner_prize` need to be for following to beat exiting?
+The `tournament` preset implements all of this. **It is self-sustaining in simulation, but only because
+noise traders lose money.** Cooperators' profits are those players' losses plus their entry fees. Whether
+real casual players will keep paying that, for fun or to be part of the drawing, is the question a playtest
+has to answer.
 
-**Open questions for the team:**
-- Who owns the leftover pool native?
-- Is collusion meant to be allowed, or designed for?
-- Is fee revenue meant to pay for anything beyond the winner?
+**Still not modelled:** strategies beyond follow/exit (for example, mixing a little correcting into an exit
+to share the prize), Sybil teams, colluding teams, MEV and block ordering, gas costs, and day-to-day token
+or Zora-coin value.
 """)
 
 nb = nbf.v4.new_notebook(cells=cells, metadata={"kernelspec": {"name": "python3", "display_name": "Python 3", "language": "python"}})

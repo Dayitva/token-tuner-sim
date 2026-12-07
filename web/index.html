@@ -103,7 +103,7 @@ progress { width: 140px; accent-color: var(--accent); }
 <body>
 <header>
   <h1>Token Tuner Simulator</h1>
-  <p>Agents try to draw the curve on a live chart. Each run simulates one pool-day: a presale, then the AMM opens, with lock checks, fees, scoring and payouts. The engine is identical to the Python notebook's (same seed, same run).</p>
+  <p>Agents try to draw the curve on a live chart. Each run simulates one pool-day: a presale, then the AMM opens, with lock checks, fees, scoring and payouts. Compare the spec, the mechanical fixes, and the tournament incentive design. The engine is identical to the Python notebook's (same seed, same run).</p>
   <button id="theme" title="Toggle light/dark">Theme</button>
 </header>
 <div class="layout">
@@ -112,6 +112,7 @@ progress { width: 140px; accent-color: var(--accent); }
     <div class="presets" role="group" aria-label="Presets">
       <button data-preset="spec">Spec as written</button>
       <button data-preset="recommended">Recommended fixes</button>
+      <button data-preset="tournament">Tournament</button>
     </div>
     <p class="hint"><span class="swatch" style="background:var(--accent);border-radius:50%;width:6px;height:6px"></span>marks a setting that differs from the spec.</p>
     <div id="fields"></div>
@@ -164,6 +165,20 @@ progress { width: 140px; accent-color: var(--accent); }
         <span class="muted" id="mc-note">Runs the current settings across many seeds.</span>
       </div>
       <div id="mc-out"></div>
+    </section>
+
+    <section class="card">
+      <h2>Strategic play: do players drift toward defecting?</h2>
+      <p class="hint" style="margin:0 0 10px">Replicator dynamics. A fixed number of players choose between following and exiting. Each generation plays the current settings over several seeds, then players move toward whichever strategy paid more (shares × e<sup>4·(PnL − mean)</sup>). Agents other than followers and exiters keep the counts set in Settings.</p>
+      <div class="mc-controls">
+        <label for="rp-n">Players</label><input id="rp-n" type="number" min="4" max="100" value="30">
+        <label for="rp-g">Generations</label><input id="rp-g" type="number" min="2" max="40" value="10">
+        <label for="rp-s">Seeds/gen</label><input id="rp-s" type="number" min="2" max="100" value="12">
+        <button class="primary" id="rp-run">Run</button>
+        <progress id="rp-prog" value="0" max="1" hidden></progress>
+        <span class="muted" id="rp-note">Starts at half followers, half exiters.</span>
+      </div>
+      <div id="rp-out"></div>
     </section>
 
     <section class="card">
