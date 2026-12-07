@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Tuner Simulator</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f7; --surface: #fcfcfb; --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;
+  --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.10); --wash: rgba(11,11,11,0.04);
+  --accent: #2a78d6; --good: #0ca30c; --critical: #d03b3b; --good-ink: #006300;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; --s5: #e87ba4; --s6: #008300; --s7: #6250d6; --s8: #e34948;
+  --band: rgba(42,120,214,0.14); --presale: rgba(11,11,11,0.035);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10); --wash: rgba(255,255,255,0.05);
+    --accent: #3987e5; --good-ink: #0ca30c;
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767;
+    --band: rgba(57,135,229,0.20); --presale: rgba(255,255,255,0.04);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0d0d0d; --surface: #1a1a19; --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
+  --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10); --wash: rgba(255,255,255,0.05);
+  --accent: #3987e5; --good-ink: #0ca30c;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #008300; --s7: #9085e9; --s8: #e66767;
+  --band: rgba(57,135,229,0.20); --presale: rgba(255,255,255,0.04);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { padding: 18px 20px 10px; display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; }
+header h1 { font-size: 20px; margin: 0; font-weight: 650; }
+header p { margin: 0; color: var(--ink-2); flex: 1 1 320px; }
+.layout { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 16px; padding: 0 20px 24px; align-items: start; }
+@media (max-width: 900px) { .layout { grid-template-columns: minmax(0, 1fr); padding: 0 16px 24px; } header { padding: 16px 16px 8px; } main.stack { order: -1; } }
+aside, main { min-width: 0; }
+body { overflow-x: hidden; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+.stack { display: grid; gap: 16px; min-width: 0; }
+aside.card { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; padding: 12px 14px; }
+@media (max-width: 900px) { aside.card { position: static; max-height: none; } }
+h2 { font-size: 15px; margin: 0 0 8px; font-weight: 620; }
+h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 14px 0 6px; font-weight: 600; }
+.presets { display: flex; gap: 6px; flex-wrap: wrap; }
+button { font: inherit; border: 1px solid var(--border); background: var(--surface); color: var(--ink); border-radius: 7px; padding: 6px 10px; cursor: pointer; }
+button:hover { background: var(--wash); }
+button.primary { background: var(--accent); border-color: transparent; color: #fff; }
+button.primary:hover { filter: brightness(1.08); }
+button.on { outline: 2px solid var(--accent); outline-offset: -1px; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+details { border-top: 1px solid var(--border); padding: 4px 0; }
+details:first-of-type { border-top: 0; }
+summary { cursor: pointer; padding: 6px 0; font-weight: 600; list-style-position: outside; }
+.field { display: grid; grid-template-columns: 1fr 112px; gap: 8px; align-items: center; padding: 3px 0; }
+.field label { color: var(--ink-2); font-size: 13px; display: flex; gap: 6px; align-items: center; }
+.field label .mod { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; visibility: hidden; }
+.field.changed label .mod { visibility: visible; }
+.field input[type=number], .field select { width: 100%; font: inherit; font-size: 13px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--page); color: var(--ink); }
+.field input[type=checkbox] { justify-self: start; width: 16px; height: 16px; }
+.hint { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
+.banner { display: flex; gap: 10px 24px; flex-wrap: wrap; align-items: center; }
+.status { display: inline-flex; align-items: center; gap: 8px; font-weight: 650; font-size: 16px; }
+.status svg { flex: none; }
+.kv { display: flex; gap: 6px 22px; flex-wrap: wrap; color: var(--ink-2); font-size: 13px; }
+.kv b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.chart { position: relative; width: 100%; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); margin: 2px 0 8px; }
+.legend i { display: inline-block; width: 14px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 6px; }
+.legend i.box { height: 10px; border: 0; border-radius: 2px; }
+.tooltip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border); box-shadow: 0 4px 16px rgba(0,0,0,.12); border-radius: 8px; padding: 8px 10px; font-size: 12px; min-width: 160px; display: none; z-index: 5; color: var(--ink); }
+.tooltip .row { display: flex; justify-content: space-between; gap: 14px; font-variant-numeric: tabular-nums; }
+.tooltip .row span:first-child { color: var(--ink-2); }
+.playback { display: flex; gap: 10px; align-items: center; margin-top: 8px; }
+.playback input[type=range] { flex: 1; accent-color: var(--accent); }
+.playback output { font-variant-numeric: tabular-nums; color: var(--ink-2); font-size: 12px; min-width: 92px; text-align: right; }
+.grid2 { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 16px; }
+@media (max-width: 1100px) { .grid2 { grid-template-columns: 1fr; } }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 5px 8px 5px 0; border-bottom: 1px solid var(--border); }
+th { color: var(--muted); font-weight: 600; font-size: 12px; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.tile { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.tile .v { font-size: 22px; font-weight: 650; }
+.tile .l { font-size: 12px; color: var(--ink-2); }
+.mc-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+.mc-controls input { width: 70px; font: inherit; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--page); color: var(--ink); }
+progress { width: 140px; accent-color: var(--accent); }
+.muted { color: var(--muted); }
+.agents-help dt { font-weight: 600; margin-top: 6px; }
+.agents-help dd { margin: 0 0 0 16px; color: var(--ink-2); font-size: 13px; }
+.scroll-x { overflow-x: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Token Tuner Simulator</h1>
+  <p>Agents try to draw the curve on a live chart. Each run simulates one pool-day: a presale, then the AMM opens, with lock checks, fees, scoring and payouts. The engine is identical to the Python notebook's (same seed, same run).</p>
+  <button id="theme" title="Toggle light/dark">Theme</button>
+</header>
+<div class="layout">
+  <aside class="card" id="controls" aria-label="Simulation settings">
+    <h2>Settings</h2>
+    <div class="presets" role="group" aria-label="Presets">
+      <button data-preset="spec">Spec as written</button>
+      <button data-preset="recommended">Recommended fixes</button>
+    </div>
+    <p class="hint"><span class="swatch" style="background:var(--accent);border-radius:50%;width:6px;height:6px"></span>marks a setting that differs from the spec.</p>
+    <div id="fields"></div>
+  </aside>
+
+  <main class="stack">
+    <section class="card" aria-live="polite">
+      <div class="banner">
+        <div class="status" id="status"></div>
+        <div class="kv" id="kv"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Price vs. target curve</h2>
+      <div class="legend" id="price-legend"></div>
+      <div class="chart" id="price-chart"></div>
+      <div class="playback">
+        <button id="play" aria-label="Play">Play</button>
+        <input type="range" id="scrub" min="0" max="0" value="0" aria-label="Playback position">
+        <output id="scrub-out"></output>
+      </div>
+    </section>
+
+    <div class="grid2">
+      <section class="card">
+        <h2>PnL per agent, by type</h2>
+        <p class="hint" style="margin:0 0 8px">Mean native gained or lost per agent, including prizes. Unsold tokens are worth 0 at day end.</p>
+        <div class="chart" id="pnl-chart"></div>
+      </section>
+      <section class="card">
+        <h2>Cost to force a lock</h2>
+        <p class="hint" style="margin:0 0 8px">Native a griefer would need to push the price past the upper lock band at each moment, if trades lock (spec) rather than revert.</p>
+        <div class="chart" id="cost-chart"></div>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>Who wins under each scoring rule</h2>
+      <div class="scroll-x" id="scores"></div>
+      <p class="hint">Drift and survival (spec): lowest wins. Corrective (proposed): total log-deviation removed, highest wins. Only agents with at least one AMM trade can win.</p>
+    </section>
+
+    <section class="card">
+      <h2>Monte Carlo</h2>
+      <div class="mc-controls">
+        <label for="mc-n">Seeds</label><input id="mc-n" type="number" min="5" max="1000" value="100">
+        <button class="primary" id="mc-run">Run Monte Carlo</button>
+        <progress id="mc-prog" value="0" max="1" hidden></progress>
+        <span class="muted" id="mc-note">Runs the current settings across many seeds.</span>
+      </div>
+      <div id="mc-out"></div>
+    </section>
+
+    <section class="card">
+      <h2>Agent types</h2>
+      <dl class="agents-help" id="agents-help"></dl>
+    </section>
+  </main>
+</div>
+<div class="tooltip" id="tip" role="tooltip"></div>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
